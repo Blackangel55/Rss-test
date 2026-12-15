@@ -1,35 +1,3 @@
-"""
-Telegram bot built with Kurigram, ready for Docker and Koyeb.
-
-Features:
-    - /start, /help and echo handlers
-    - RSS watcher: polls RSS_FEED_URL every CHECK_INTERVAL_MINUTES and
-      posts new items to CHANNEL_ID.
-    - Startup notice: DMs ADMIN_ID after the bot has stayed up for
-      STARTUP_NOTICE_DELAY seconds (skipped if the instance is shutting down,
-      so the old instance during a Koyeb rolling deploy stays quiet).
-
-Configuration (environment variables, see .env.example):
-    API_ID, API_HASH       - from https://my.telegram.org
-    BOT_TOKEN              - from @BotFather on Telegram
-    RSS_FEED_URL           - one or more RSS/Atom feed URLs, comma-separated
-    CHANNEL_ID             - @channelusername or numeric id like -1001234567890
-                             (the bot must be an admin of the channel)
-    ADMIN_ID               - your numeric Telegram user ID (from @userinfobot);
-                             used by the Credits button and startup notice.
-                             You must press /start in the bot once, or
-                             Telegram will not let it DM you.
-    CHECK_INTERVAL_MINUTES - how often to check the feeds (default: 15)
-    STARTUP_NOTICE_DELAY   - seconds to wait before DMing the admin (default: 90).
-                             Keep it longer than the Koyeb overlap gap
-                             between old and new deployment.
-    PORT                   - port for the health-check server (default: 8000).
-                             Koyeb sets this automatically for web services.
-
-Run locally:  docker compose up --build
-Deploy:       see DEPLOY_KOYEB.md (Worker service, or Web service with health check)
-"""
-
 import html
 import json
 import logging
@@ -46,7 +14,6 @@ from pathlib import Path
 import feedparser
 from dotenv import load_dotenv
 
-# Kurigram is a drop-in Pyrogram fork, so the import name stays `pyrogram`.
 from pyrogram import Client, enums, filters, idle
 from pyrogram.errors import FloodWait
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
@@ -62,8 +29,6 @@ logger = logging.getLogger(__name__)
 STATE_FILE = Path(__file__).with_name("seen.json")
 MAX_SEEN_PER_FEED = 200
 
-# Unique per process start, so overlapping instances can be told apart
-# in the logs (same id restarting = crash loop, many ids = many deploys).
 INSTANCE_ID = secrets.token_hex(4)
 
 # Monotonic clock for uptime: not affected by system clock changes.
@@ -85,6 +50,29 @@ def parse_channel_id(raw: str):
         return raw
 
 
+def split_feed_urls(raw: str) -> list:
+    """
+    Split the RSS_FEED_URL setting into separate feed URLs.
+
+    Feeds are separated by whitespace / new lines, or by a comma that is
+    directly followed by http:// or https://. A comma inside a URL, like the
+    category list in  ...&cat=120,188,123&passkey=...  is NOT a separator,
+    so such a link stays in one piece.
+    """
+    parts = re.split(r"\s+|,(?=\s*https?://)", (raw or "").strip())
+    return [p for p in parts if p]
+
+
+def safe_url(url: str) -> str:
+    """Hide secrets (passkey, token, ...) in a URL before it goes to the logs."""
+    return re.sub(
+        r"((?:passkey|token|apikey|api_key|key|secret|auth)=)[^&\s]+",
+        r"\1***",
+        url,
+        flags=re.IGNORECASE,
+    )
+
+
 def get_config() -> dict:
     """Read and validate configuration from the environment."""
     try:
@@ -100,9 +88,15 @@ def get_config() -> dict:
     if not bot_token:
         sys.exit("BOT_TOKEN is missing. Copy .env.example to .env and fill it in.")
 
-    feed_urls = [u.strip() for u in os.environ.get("RSS_FEED_URL", "").split(",") if u.strip()]
+    feed_urls = split_feed_urls(os.environ.get("RSS_FEED_URL", ""))
     if not feed_urls:
         sys.exit("RSS_FEED_URL is missing. Copy .env.example to .env and fill it in.")
+    bad = [u for u in feed_urls if not u.lower().startswith(("http://", "https://"))]
+    if bad:
+        sys.exit(
+            "RSS_FEED_URL has an entry that is not a http(s) link: %r. "
+            "Separate several feeds with a space or new line." % safe_url(bad[0])
+        )
 
     channel_id_raw = os.environ.get("CHANNEL_ID")
     if not channel_id_raw:
@@ -223,8 +217,7 @@ async def echo_handler(client: Client, message):
         await message.reply_text("I only echo text messages for now.")
         return
 
-    # Never echo our own notices (or earlier echoes) back, or they pile up
-    # as "You said: You said: ...".
+
     if message.text.startswith("You said:") or "Bot started" in message.text:
         return
 
@@ -297,9 +290,7 @@ def credits_markup():
     )
 
 
-# Some sites (e.g. Nyaa behind Cloudflare) block feedparser's default
-# User-Agent or datacenter IPs with an HTML challenge page instead of XML,
-# so we fetch with a browser UA and log what we actually received.
+
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -313,6 +304,7 @@ def download(url: str):
     Returns (status, data) on success, (None, None) on failure.
     Retries 5xx responses and connection errors; 4xx fails immediately.
     """
+    shown = safe_url(url)   # never put the passkey in the logs
     for attempt in range(1, 4):
         req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
         try:
@@ -322,19 +314,23 @@ def download(url: str):
             if 500 <= e.code < 600 and attempt < 3:
                 wait = 5 * attempt
                 logger.warning("Feed %s: HTTP %s (attempt %d/3), retrying in %ds...",
-                               url, e.code, attempt, wait)
+                               shown, e.code, attempt, wait)
                 time.sleep(wait)
                 continue
-            logger.warning("Feed %s returned HTTP %s.", url, e.code)
+            logger.warning("Feed %s returned HTTP %s.", shown, e.code)
+            return None, None
+        except ValueError as e:
+            # Bad URL (e.g. not http/https): retrying cannot help.
+            logger.error("Feed %s is not a valid URL: %s", shown, safe_url(str(e)))
             return None, None
         except Exception:
             if attempt < 3:
                 wait = 5 * attempt
                 logger.warning("Feed %s: download failed (attempt %d/3), retrying in %ds...",
-                               url, attempt, wait)
+                               shown, attempt, wait)
                 time.sleep(wait)
                 continue
-            logger.exception("Error downloading feed %s.", url)
+            logger.exception("Error downloading feed %s.", shown)
             return None, None
     return None, None  # unreachable, safety net
 
@@ -353,7 +349,7 @@ def fetch_feed(url: str) -> list:
         snippet = data[:200].decode("utf-8", "replace").replace("\n", " ")
         logger.warning(
             "Could not parse feed %s (HTTP %s): %s | body starts with: %.200s",
-            url, status, parsed.bozo_exception, snippet,
+            safe_url(url), status, parsed.bozo_exception, snippet,
         )
         return []
     return parsed.entries
@@ -377,9 +373,7 @@ def check_feeds(feed_urls: list, seen: dict) -> list:
 
         entries = fetch_feed(url)
         if not entries:
-            # Fetch failed (or the feed is genuinely empty): don't touch
-            # `seen` for this feed, so the next successful fetch seeds quietly.
-            logger.info("Checked %s: no entries fetched; will retry next cycle.", url)
+            logger.info("Checked %s: no entries fetched; will retry next cycle.", safe_url(url))
             continue
 
         known = set(seen.get(url, []) or [])
@@ -390,17 +384,16 @@ def check_feeds(feed_urls: list, seen: dict) -> list:
             if uid and uid not in known:
                 fresh.append((uid, entry))
 
-        # Oldest first, so the channel reads in chronological order.
         for uid, entry in reversed(fresh):
             known.add(uid)
             if not first_success:
                 new_items.append(entry)
         seen[url] = sorted(known)[-MAX_SEEN_PER_FEED:]
-        logger.info("Checked %s: %d new item(s).", url, 0 if first_success else len(fresh))
+        logger.info("Checked %s: %d new item(s).", safe_url(url), 0 if first_success else len(fresh))
     return new_items
 
 
-POST_DELAY_SECONDS = 3   # Telegram allows ~20 msgs/min per chat; 3s stays under it
+POST_DELAY_SECONDS = 3  
 MAX_POST_RETRIES = 5
 
 
@@ -445,18 +438,15 @@ def rss_poller_loop(feed_urls: list, channel_id, interval_minutes: int):
             new_items = check_feeds(feed_urls, seen)
             save_seen(seen)
             for entry in new_items:
-                # Old instance got SIGTERM: stop posting right away so the
-                # new instance does not double-post the same items.
+
                 if SHUTTING_DOWN.is_set():
                     return
                 post_entry(entry, channel_id)
-                # Gentle pacing to stay under Telegram rate limits.
                 if SHUTTING_DOWN.wait(POST_DELAY_SECONDS):
                     return
         except Exception:
             logger.exception("RSS poller iteration failed")
 
-        # Sleep, but wake up immediately if shutdown starts.
         if SHUTTING_DOWN.wait(interval_minutes * 60):
             return
 
@@ -541,14 +531,11 @@ def start_health_server(port: int):
 # ------------------------------------------------------------------ main ---
 
 if __name__ == "__main__":
-    # Bind the health-check port first so the platform sees us as alive
-    # even while Telegram is still connecting.
     start_health_server(config["port"])
     app.start()
     logger.info("Instance %s started.", INSTANCE_ID)
 
-    # Delayed startup notice: only fires if this instance is still alive
-    # (and not shutting down) after the delay.
+
     notice_timer = threading.Timer(config["notice_delay"], notify_admin_started)
     notice_timer.daemon = True
     notice_timer.start()
@@ -564,8 +551,8 @@ if __name__ == "__main__":
         len(config["feed_urls"]), config["channel_id"], config["interval"],
     )
 
-    idle()  # block until SIGINT/SIGTERM (e.g. Ctrl+C or a Koyeb redeploy)
-
+    idle() 
+    
     SHUTTING_DOWN.set()   # tell timer and poller threads to stop
     notice_timer.cancel()
     app.stop()
